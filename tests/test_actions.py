@@ -122,3 +122,35 @@ def test_safe_set_theme_accepts_valid_theme():
 
     assert app.theme == "textual-light"
     app.notify.assert_not_called()
+
+@pytest.mark.asyncio
+async def test_blood_and_hemo_themes_registered_and_selectable():
+    """The built-in blood and hemo themes should be registered on mount and selectable."""
+    from unittest.mock import patch
+
+    app = Mastui()
+    app.notify = MagicMock()
+
+    with patch("mastui.app.load_custom_themes", return_value=[]), patch.object(
+        Mastui, "select_profile", return_value=None
+    ):
+        async with app.run_test(size=(100, 30)):
+            assert "blood" in app.available_themes
+            blood = app.available_themes["blood"]
+            assert blood.primary == "#dc1f3a"
+            assert blood.background == "#0a0a0a"
+            assert blood.foreground == "#e3e1dd"
+            assert blood.accent == "#d1bc8c"
+
+            assert "hemo" in app.available_themes
+            hemo = app.available_themes["hemo"]
+            assert hemo.primary == "#ff8fb1"
+            assert hemo.background == "#161127"
+            assert hemo.foreground == "#f7e6ee"
+            assert hemo.accent == "#a8e0ff"
+
+            app._safe_set_theme("blood")
+            assert app.theme == "blood"
+            app._safe_set_theme("hemo")
+            assert app.theme == "hemo"
+            app.notify.assert_not_called()

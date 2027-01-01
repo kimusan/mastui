@@ -31,6 +31,7 @@ from mastui.conversation_screen import ConversationScreen
 from mastui.keybind_manager import KeybindManager
 from mastui.log_viewer_screen import LogViewerScreen
 from mastui.logging_config import setup_logging
+from mastui.blood import blood_theme, hemo_theme
 from mastui.retro import retro_theme_builtin
 from mastui.theme_manager import load_custom_themes
 from mastui.config import Config
@@ -166,6 +167,8 @@ class Mastui(App):
         for theme in load_custom_themes():
             self.register_theme(theme)
         self.register_theme(retro_theme_builtin)
+        self.register_theme(blood_theme)
+        self.register_theme(hemo_theme)
 
         if self.action == "add_account":
             log.debug(f"Action '{self.action}' specified, showing login screen.")
