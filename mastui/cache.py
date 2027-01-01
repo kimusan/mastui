@@ -34,7 +34,7 @@ class Cache:
             return None
 
     def initialize_database(self):
-        """Create tables if they don't exist. Called once at startup."""
+        """Create tables if they don't exist and migrate legacy schemas."""
         conn = self._get_conn()
         if not conn:
             return
@@ -42,12 +42,37 @@ class Cache:
             cursor = conn.cursor()
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS posts (
-                    id TEXT PRIMARY KEY,
+                    id TEXT NOT NULL,
                     timeline_id TEXT NOT NULL,
                     created_at TEXT NOT NULL,
-                    data TEXT NOT NULL
+                    data TEXT NOT NULL,
+                    PRIMARY KEY (timeline_id, id)
                 )
             """)
+            # Migrate legacy single-column PRIMARY KEY (id) to (timeline_id, id)
+            # so posts from different Mastodon instances cannot collide on ID.
+            cursor.execute("PRAGMA table_info(posts)")
+            pk_cols = {
+                row["name"]: row["pk"] for row in cursor.fetchall() if row["pk"]
+            }
+            if pk_cols == {"id": 1}:
+                log.info("Migrating posts cache schema to composite primary key.")
+                cursor.execute("ALTER TABLE posts RENAME TO posts_old")
+                cursor.execute("""
+                    CREATE TABLE posts (
+                        id TEXT NOT NULL,
+                        timeline_id TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        data TEXT NOT NULL,
+                        PRIMARY KEY (timeline_id, id)
+                    )
+                """)
+                cursor.execute("""
+                    INSERT OR IGNORE INTO posts (id, timeline_id, created_at, data)
+                    SELECT id, timeline_id, created_at, data FROM posts_old
+                """)
+                cursor.execute("DROP TABLE posts_old")
+
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS conversations (
                     id TEXT PRIMARY KEY,
@@ -237,17 +262,39 @@ class Cache:
                 conn.close()
 
     def delete_post(self, post_id: str):
-        """Remove a post from all timelines in the cache."""
+        """Remove a home-instance post from local timelines in the cache."""
         conn = self._get_conn()
         if not conn:
             return
         try:
             cursor = conn.cursor()
-            cursor.execute("DELETE FROM posts WHERE id = ?", (post_id,))
+            cursor.execute(
+                "DELETE FROM posts WHERE id = ? AND timeline_id NOT LIKE 'remote-%'",
+                (post_id,),
+            )
             conn.commit()
             log.info(f"Deleted post {post_id} from cache.")
         except sqlite3.Error as e:
             log.error(f"Failed to delete post {post_id} from cache: {e}", exc_info=True)
+        finally:
+            if conn:
+                conn.close()
+
+    def delete_timeline(self, timeline_id: str):
+        """Remove all cached posts for a specific timeline."""
+        conn = self._get_conn()
+        if not conn:
+            return
+        try:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM posts WHERE timeline_id = ?", (timeline_id,))
+            conn.commit()
+            log.info(f"Deleted cached posts for timeline '{timeline_id}'.")
+        except sqlite3.Error as e:
+            log.error(
+                f"Failed to delete cached posts for timeline '{timeline_id}': {e}",
+                exc_info=True,
+            )
         finally:
             if conn:
                 conn.close()

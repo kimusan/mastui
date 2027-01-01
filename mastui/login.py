@@ -17,9 +17,9 @@ from textual.widgets import (
 )
 from textual.css.query import NoMatches
 from textual.screen import ModalScreen
-from urllib.parse import urlparse
 
 from mastui.mastodon_api import login, create_app
+from mastui.utils import clean_host as _clean_host
 import logging
 
 log = logging.getLogger(__name__)
@@ -93,30 +93,7 @@ class LoginScreen(ModalScreen):
 
     def clean_host(self, host_input: str) -> str:
         """Cleans the host input to be a valid domain."""
-        if not host_input:
-            return ""
-
-        host_input = host_input.strip()
-        if not host_input:
-            return ""
-
-        # Prepend a scheme if one isn't present, for urlparse to work correctly.
-        if "://" not in host_input:
-            host_input = "https://" + host_input
-
-        parsed_url = urlparse(host_input)
-        hostname = parsed_url.hostname
-        if not hostname or any(ch.isspace() for ch in hostname):
-            return ""
-
-        try:
-            port = parsed_url.port
-        except ValueError:
-            return ""
-
-        if port is not None:
-            return f"{hostname}:{port}"
-        return hostname
+        return _clean_host(host_input)
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         status = self.query_one("#login-status")

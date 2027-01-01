@@ -11,7 +11,12 @@ from textual.widget import Widget
 from textual.containers import Vertical, Horizontal
 from textual import events, on
 from textual.message import Message
-from mastui.utils import get_full_content_md, format_datetime, to_markdown
+from mastui.utils import (
+    get_full_content_md,
+    format_datetime,
+    normalize_remote_acct,
+    to_markdown,
+)
 from mastui.filters import get_status_filter_warning
 from mastui.image import ImageWidget
 from mastui.messages import SelectPost, VoteOnPoll, ViewHashtag
@@ -40,17 +45,33 @@ class PostMessage(Message):
 class LikePost(PostMessage):
     """A message to like a post."""
 
-    def __init__(self, post_id: str, favourited: bool):
+    def __init__(
+        self,
+        post_id: str,
+        favourited: bool,
+        remote_host: str | None = None,
+        status_url: str | None = None,
+    ):
         super().__init__(post_id)
         self.favourited = favourited
+        self.remote_host = remote_host
+        self.status_url = status_url
 
 
 class BoostPost(PostMessage):
     """A message to boost a post."""
 
-    def __init__(self, post_id: str, reblogged: bool):
+    def __init__(
+        self,
+        post_id: str,
+        reblogged: bool,
+        remote_host: str | None = None,
+        status_url: str | None = None,
+    ):
         super().__init__(post_id)
         self.reblogged = reblogged
+        self.remote_host = remote_host
+        self.status_url = status_url
 
 class DeletePost(PostMessage):
     """A message to delete a post."""
@@ -103,11 +124,21 @@ class PollChoice(Horizontal):
 class PollWidget(Vertical):
     """A widget to display a poll."""
 
-    def __init__(self, poll: dict, timeline_id: str, post_id: str, **kwargs):
+    def __init__(
+        self,
+        poll: dict,
+        timeline_id: str,
+        post_id: str,
+        remote_host: str | None = None,
+        status_url: str | None = None,
+        **kwargs,
+    ):
         super().__init__(**kwargs)
         self.poll = poll
         self.timeline_id = timeline_id
         self.post_id = post_id
+        self.remote_host = remote_host
+        self.status_url = status_url
         self.add_class("poll-container")
         self.styles.height = "auto"
 
@@ -163,6 +194,8 @@ class PollWidget(Vertical):
                     event.radio_set.pressed_index,
                     self.timeline_id,
                     self.post_id,
+                    remote_host=self.remote_host,
+                    status_url=self.status_url,
                 )
             )
             # Disable the radio set to prevent re-voting
@@ -172,10 +205,13 @@ class PollWidget(Vertical):
 class Post(Vertical):
     """A widget to display a single post."""
 
-    def __init__(self, post, timeline_id: str, **kwargs):
+    def __init__(
+        self, post, timeline_id: str, remote_host: str | None = None, **kwargs
+    ):
         super().__init__(**kwargs)
         self.post = post
         self.timeline_id = timeline_id
+        self.remote_host = remote_host
         self.add_class("timeline-item")
         self.capture_mouse = True
         self._rendered_content = None
@@ -205,11 +241,27 @@ class Post(Vertical):
 
         # Check for mentions
         try:
-            user_id = self.app.me["id"]
-            if any(
-                mention["id"] == user_id
-                for mention in status_to_display.get("mentions", [])
-            ):
+            me = getattr(self.app, "me", None)
+            if not me:
+                return
+            if self.remote_host:
+                config = getattr(self.app, "config", None)
+                home_host = getattr(config, "mastodon_host", None)
+                my_acct = normalize_remote_acct(me.get("acct"), home_host).lower()
+                is_mentioned = any(
+                    normalize_remote_acct(
+                        mention.get("acct"), self.remote_host
+                    ).lower()
+                    == my_acct
+                    for mention in status_to_display.get("mentions", [])
+                )
+            else:
+                user_id = me["id"]
+                is_mentioned = any(
+                    mention["id"] == user_id
+                    for mention in status_to_display.get("mentions", [])
+                )
+            if is_mentioned:
                 self.add_class("mention")
         except Exception as e:
             log.error(f"Could not check for mentions: {e}")
@@ -221,7 +273,12 @@ class Post(Vertical):
 
         if is_reblog:
             booster_display_name = safe_markup(self.post["account"]["display_name"])
-            booster_acct = safe_markup(self.post["account"]["acct"])
+            raw_booster_acct = self.post["account"].get("acct", "")
+            booster_acct = safe_markup(
+                normalize_remote_acct(raw_booster_acct, self.remote_host)
+                if self.remote_host
+                else raw_booster_acct
+            )
             yield Static(
                 f"🚀 Boosted by {booster_display_name} (@{booster_acct})",
                 classes="boost-header",
@@ -229,7 +286,12 @@ class Post(Vertical):
 
         spoiler_text = status_to_display.get("spoiler_text")
         author_display_name = safe_markup(status_to_display["account"]["display_name"])
-        author_acct = safe_markup(status_to_display["account"]["acct"])
+        raw_author_acct = status_to_display["account"].get("acct", "")
+        author_acct = safe_markup(
+            normalize_remote_acct(raw_author_acct, self.remote_host)
+            if self.remote_host
+            else raw_author_acct
+        )
         author = f"{author_display_name} (@{author_acct})"
         self.border_title = safe_markup(author)
         if spoiler_text:
@@ -252,6 +314,8 @@ class Post(Vertical):
                 self._rendered_poll,
                 timeline_id=self.timeline_id,
                 post_id=status_to_display["id"],
+                remote_host=self.remote_host,
+                status_url=status_to_display.get("url") or status_to_display.get("uri"),
             )
 
         if self.app.config.image_support and status_to_display.get("media_attachments"):
@@ -307,8 +371,27 @@ class Post(Vertical):
         self.query_one(".action-spinner").display = False
 
     def update_from_post(self, post, force_content_update: bool = False):
-        self.post = post
-        status_to_display = self.post.get("reblog") or self.post
+        if self.remote_host:
+            # Preserve remote instance IDs/accounts while merging home-resolved state.
+            incoming = post.get("reblog") or post
+            target = self.post.get("reblog") or self.post
+            for key in (
+                "favourited",
+                "reblogged",
+                "favourites_count",
+                "reblogs_count",
+                "poll",
+                "content",
+                "spoiler_text",
+                "filtered",
+            ):
+                if key in incoming:
+                    target[key] = incoming[key]
+            target.pop("_cached_markdown", None)
+            status_to_display = target
+        else:
+            self.post = post
+            status_to_display = self.post.get("reblog") or self.post
 
         # Update classes
         self.set_class(bool(status_to_display.get("favourited")), "favourited")
@@ -362,6 +445,9 @@ class Post(Vertical):
                         new_poll,
                         timeline_id=self.timeline_id,
                         post_id=status_to_display["id"],
+                        remote_host=self.remote_host,
+                        status_url=status_to_display.get("url")
+                        or status_to_display.get("uri"),
                     ),
                     after=self.query_one(".post-footer"),
                 )

@@ -7,6 +7,7 @@ from mastui import __version__ as package_version
 from mastui.header import CustomHeader
 from mastui.login import LoginScreen
 from mastui.post import PostScreen
+from mastui.reply import ReplyScreen
 from mastui.edit_post_screen import EditPostScreen
 from mastui.splash import SplashScreen
 from mastui.mastodon_api import get_api
@@ -814,9 +815,74 @@ class Mastui(App):
                 self.notify, f"Error updating post: {e}", severity="error"
             )
 
+    def resolve_remote_status(self, status_url: str | None) -> dict | None:
+        """Resolve a remote status URL onto the user's home instance."""
+        if not self.api or not status_url:
+            return None
+        results = self.api.search_v2(
+            q=status_url, resolve=True, result_type="statuses"
+        )
+        statuses = results.get("statuses") or []
+        if statuses:
+            return statuses[0]
+        return None
+
+    def open_remote_reply(self, post_to_reply_to: dict, remote_host: str) -> None:
+        """Resolve a remote post on the home instance before opening ReplyScreen."""
+        status_url = post_to_reply_to.get("url") or post_to_reply_to.get("uri")
+        if not status_url:
+            self.resume_timers()
+            self.notify(
+                "Could not reply: remote post has no URL to resolve.",
+                severity="error",
+            )
+            return
+
+        def worker():
+            try:
+                resolved = self.resolve_remote_status(status_url)
+                if not resolved:
+                    self.call_from_thread(
+                        self.notify,
+                        f"Could not resolve post from {remote_host} on your home instance.",
+                        severity="warning",
+                    )
+                    self.call_from_thread(self.resume_timers)
+                    return
+
+                def push_reply():
+                    self.push_screen(
+                        ReplyScreen(
+                            resolved,
+                            max_characters=self.max_characters,
+                            visibility=resolved.get("visibility", "public"),
+                        ),
+                        self.on_reply_screen_dismiss,
+                    )
+
+                self.call_from_thread(push_reply)
+            except Exception as e:
+                log.error(f"Error resolving remote reply {status_url}: {e}", exc_info=True)
+                self.call_from_thread(
+                    self.notify, f"Error preparing reply: {e}", severity="error"
+                )
+                self.call_from_thread(self.resume_timers)
+
+        self.run_worker(worker, thread=True)
+
+    @staticmethod
+    def _pending_action_key(
+        action: str, post_id: str, remote_host: str | None = None
+    ) -> tuple:
+        if remote_host:
+            return (action, remote_host, post_id)
+        return (action, post_id)
+
     @on(LikePost)
     def handle_like_post(self, message: LikePost):
-        action_key = ("like", message.post_id)
+        action_key = self._pending_action_key(
+            "like", message.post_id, message.remote_host
+        )
         if action_key in self._pending_post_actions:
             self.notify(
                 "You're pressing like too fast! Action is still processing...",
@@ -825,19 +891,54 @@ class Mastui(App):
             return
         self._pending_post_actions.add(action_key)
         self.run_worker(
-            lambda: self.do_like_post(message.post_id, message.favourited),
+            lambda: self.do_like_post(
+                message.post_id,
+                message.favourited,
+                remote_host=message.remote_host,
+                status_url=message.status_url,
+            ),
             thread=True,
         )
 
-    def do_like_post(self, post_id: str, favourited: bool):
+    def do_like_post(
+        self,
+        post_id: str,
+        favourited: bool,
+        remote_host: str | None = None,
+        status_url: str | None = None,
+    ):
+        action_key = self._pending_action_key("like", post_id, remote_host)
+        target_id = post_id
         try:
+            if remote_host:
+                resolved = self.resolve_remote_status(status_url)
+                if not resolved:
+                    self.post_message(
+                        ActionFailed(
+                            post_id, remote_host=remote_host, status_uri=status_url
+                        )
+                    )
+                    self.call_from_thread(
+                        self.notify,
+                        f"Could not resolve post from {remote_host} on your home instance.",
+                        severity="warning",
+                    )
+                    return
+                target_id = resolved["id"]
+
             if favourited:
-                post_data = self.api.status_unfavourite(post_id)
+                post_data = self.api.status_unfavourite(target_id)
             else:
-                post_data = self.api.status_favourite(post_id)
-            self.post_message(PostStatusUpdate(post_data))
+                post_data = self.api.status_favourite(target_id)
+            self.post_message(
+                PostStatusUpdate(
+                    post_data, source_post_id=post_id, source_uri=status_url
+                )
+            )
         except MastodonAPIError as e:
-            self.post_message(ActionFailed(post_id))
+            self.post_message(
+                ActionFailed(post_id, remote_host=remote_host, status_uri=status_url)
+            )
             err_msg = _mastodon_api_error_message(e)
             err_lower = err_msg.lower()
             if any(
@@ -851,8 +952,12 @@ class Mastui(App):
                     severity="warning",
                 )
                 try:
-                    fresh_post = self.api.status(post_id)
-                    self.post_message(PostStatusUpdate(fresh_post))
+                    fresh_post = self.api.status(target_id)
+                    self.post_message(
+                        PostStatusUpdate(
+                            fresh_post, source_post_id=post_id, source_uri=status_url
+                        )
+                    )
                 except Exception as sync_err:
                     log.debug("Could not fetch fresh post status after duplicate like: %s", sync_err)
                 return
@@ -862,16 +967,20 @@ class Mastui(App):
             )
         except Exception as e:
             log.error(f"Error liking/unliking post {post_id}: {e}", exc_info=True)
-            self.post_message(ActionFailed(post_id))
+            self.post_message(
+                ActionFailed(post_id, remote_host=remote_host, status_uri=status_url)
+            )
             self.call_from_thread(
                 self.notify, f"Error liking post: {e}", severity="error"
             )
         finally:
-            self._pending_post_actions.discard(("like", post_id))
+            self._pending_post_actions.discard(action_key)
 
     @on(BoostPost)
     def handle_boost_post(self, message: BoostPost):
-        action_key = ("boost", message.post_id)
+        action_key = self._pending_action_key(
+            "boost", message.post_id, message.remote_host
+        )
         if action_key in self._pending_post_actions:
             self.notify(
                 "You're pressing boost too fast! Action is still processing...",
@@ -880,19 +989,54 @@ class Mastui(App):
             return
         self._pending_post_actions.add(action_key)
         self.run_worker(
-            lambda: self.do_boost_post(message.post_id, message.reblogged),
+            lambda: self.do_boost_post(
+                message.post_id,
+                message.reblogged,
+                remote_host=message.remote_host,
+                status_url=message.status_url,
+            ),
             thread=True,
         )
 
-    def do_boost_post(self, post_id: str, already_reblogged: bool):
+    def do_boost_post(
+        self,
+        post_id: str,
+        already_reblogged: bool,
+        remote_host: str | None = None,
+        status_url: str | None = None,
+    ):
+        action_key = self._pending_action_key("boost", post_id, remote_host)
+        target_id = post_id
         try:
+            if remote_host:
+                resolved = self.resolve_remote_status(status_url)
+                if not resolved:
+                    self.post_message(
+                        ActionFailed(
+                            post_id, remote_host=remote_host, status_uri=status_url
+                        )
+                    )
+                    self.call_from_thread(
+                        self.notify,
+                        f"Could not resolve post from {remote_host} on your home instance.",
+                        severity="warning",
+                    )
+                    return
+                target_id = resolved["id"]
+
             if already_reblogged:
-                post_data = self.api.status_unreblog(post_id)
+                post_data = self.api.status_unreblog(target_id)
             else:
-                post_data = self.api.status_reblog(post_id)
-            self.post_message(PostStatusUpdate(post_data))
+                post_data = self.api.status_reblog(target_id)
+            self.post_message(
+                PostStatusUpdate(
+                    post_data, source_post_id=post_id, source_uri=status_url
+                )
+            )
         except MastodonAPIError as e:
-            self.post_message(ActionFailed(post_id))
+            self.post_message(
+                ActionFailed(post_id, remote_host=remote_host, status_uri=status_url)
+            )
             err_msg = _mastodon_api_error_message(e)
             err_lower = err_msg.lower()
             if not already_reblogged and _mastodon_api_status_code(e) == 403:
@@ -914,8 +1058,12 @@ class Mastui(App):
                     severity="warning",
                 )
                 try:
-                    fresh_post = self.api.status(post_id)
-                    self.post_message(PostStatusUpdate(fresh_post))
+                    fresh_post = self.api.status(target_id)
+                    self.post_message(
+                        PostStatusUpdate(
+                            fresh_post, source_post_id=post_id, source_uri=status_url
+                        )
+                    )
                 except Exception as sync_err:
                     log.debug("Could not fetch fresh post status after duplicate boost: %s", sync_err)
                 return
@@ -927,12 +1075,14 @@ class Mastui(App):
             )
         except Exception as e:
             log.error(f"Error boosting/unboosting post {post_id}: {e}", exc_info=True)
-            self.post_message(ActionFailed(post_id))
+            self.post_message(
+                ActionFailed(post_id, remote_host=remote_host, status_uri=status_url)
+            )
             self.call_from_thread(
                 self.notify, f"Error boosting post: {e}", severity="error"
             )
         finally:
-            self._pending_post_actions.discard(("boost", post_id))
+            self._pending_post_actions.discard(action_key)
 
     @on(DeletePost)
     def handle_delete_post(self, message: DeletePost):
@@ -954,48 +1104,84 @@ class Mastui(App):
     def handle_vote_on_poll(self, message: VoteOnPoll):
         self.run_worker(
             lambda: self.do_vote_on_poll(
-                message.poll_id, message.choice, message.timeline_id, message.post_id
+                message.poll_id,
+                message.choice,
+                message.timeline_id,
+                message.post_id,
+                remote_host=message.remote_host,
+                status_url=message.status_url,
             ),
             exclusive=True,
             thread=True,
         )
 
     def do_vote_on_poll(
-        self, poll_id: str, choice: int, timeline_id: str, post_id: str
+        self,
+        poll_id: str,
+        choice: int,
+        timeline_id: str,
+        post_id: str,
+        remote_host: str | None = None,
+        status_url: str | None = None,
     ):
+        target_poll_id = poll_id
+        target_post_id = post_id
+        is_remote = bool(remote_host or timeline_id.startswith("remote-"))
         try:
-            # The API returns the updated post object after voting
-            updated_post_data = self.api.poll_vote(poll_id, [choice])
+            if remote_host:
+                resolved = self.resolve_remote_status(status_url)
+                if not resolved or not resolved.get("poll"):
+                    self.call_from_thread(
+                        self.notify,
+                        f"Could not resolve poll from {remote_host} on your home instance.",
+                        severity="warning",
+                    )
+                    return
+                target_poll_id = resolved["poll"]["id"]
+                target_post_id = resolved["id"]
 
-            # Update the cache with the new post data
-            if timeline_id not in ["thread", "search"]:
+            # The API returns the updated post object after voting
+            updated_post_data = self.api.poll_vote(target_poll_id, [choice])
+
+            # Update the cache with the new post data for home timelines
+            if not is_remote and timeline_id not in ["thread", "search"]:
                 self.cache.bulk_insert_posts(timeline_id, [updated_post_data])
 
-            self.post_message(PostStatusUpdate(updated_post_data))
+            self.post_message(
+                PostStatusUpdate(
+                    updated_post_data, source_post_id=post_id, source_uri=status_url
+                )
+            )
             self.notify("Vote cast successfully!", severity="information")
         except MastodonAPIError as e:
             if "You have already voted on this poll" in str(e):
                 log.info(
-                    f"User already voted on poll {poll_id}. Fetching latest post state for post {post_id}."
+                    f"User already voted on poll {target_poll_id}. Fetching latest post state for post {target_post_id}."
                 )
                 try:
                     # Fetch the latest post data to get the correct poll state
-                    updated_post_data = self.api.status(post_id)
-                    if timeline_id not in ["thread", "search"]:
+                    updated_post_data = self.api.status(target_post_id)
+                    if not is_remote and timeline_id not in ["thread", "search"]:
                         self.cache.bulk_insert_posts(timeline_id, [updated_post_data])
-                    self.post_message(PostStatusUpdate(updated_post_data))
+                    self.post_message(
+                        PostStatusUpdate(
+                            updated_post_data,
+                            source_post_id=post_id,
+                            source_uri=status_url,
+                        )
+                    )
                 except Exception as fetch_e:
                     log.error(
-                        f"Error fetching post {post_id} after 'already voted' error: {fetch_e}",
+                        f"Error fetching post {target_post_id} after 'already voted' error: {fetch_e}",
                         exc_info=True,
                     )
                     self.notify("Could not refresh poll state.", severity="error")
             else:
-                log.error(f"Error voting on poll {poll_id}: {e}", exc_info=True)
+                log.error(f"Error voting on poll {target_poll_id}: {e}", exc_info=True)
                 self.notify(f"Error casting vote: {e}", severity="error")
                 self.action_refresh_timelines()  # Fallback
         except Exception as e:
-            log.error(f"Unexpected error voting on poll {poll_id}: {e}", exc_info=True)
+            log.error(f"Unexpected error voting on poll {target_poll_id}: {e}", exc_info=True)
             self.notify(f"Error casting vote: {e}", severity="error")
             self.action_refresh_timelines()
 
@@ -1004,9 +1190,12 @@ class Mastui(App):
         target_post = updated_post_data.get("reblog") or updated_post_data
         target_id = target_post["id"]
         target_id_str = str(target_id)
+        status_uri = message.source_uri or target_post.get("uri") or target_post.get("url")
         log.debug(f"Received PostStatusUpdate for post ID {target_id_str}")
 
-        matching_posts = self._find_post_widgets_by_status_id(target_id_str)
+        matching_posts = self._find_post_widgets_by_status_id(
+            target_id_str, status_uri=status_uri
+        )
         matching_notifs = self._find_notification_widgets_by_status_id(target_id_str)
 
         for post_widget in matching_posts:
@@ -1047,8 +1236,16 @@ class Mastui(App):
     def on_action_failed(self, message: ActionFailed) -> None:
         log.debug(f"Received ActionFailed for post ID {message.post_id}")
         target_id = str(message.post_id)
-        matching_posts = self._find_post_widgets_by_status_id(target_id)
-        matching_notifs = self._find_notification_widgets_by_status_id(target_id)
+        matching_posts = self._find_post_widgets_by_status_id(
+            target_id,
+            remote_host=message.remote_host,
+            status_uri=message.status_uri,
+        )
+        matching_notifs = (
+            []
+            if message.remote_host
+            else self._find_notification_widgets_by_status_id(target_id)
+        )
 
         for post_widget in matching_posts:
             log.debug(
@@ -1070,7 +1267,12 @@ class Mastui(App):
         else:
             log.debug(f"Spinner hidden for post ID {message.post_id}")
 
-    def _find_post_widgets_by_status_id(self, status_id: str) -> list[Post]:
+    def _find_post_widgets_by_status_id(
+        self,
+        status_id: str,
+        remote_host: str | None = None,
+        status_uri: str | None = None,
+    ) -> list[Post]:
         """Return Post widgets whose backing status (or reblog target) matches."""
         matches: list[Post] = []
         seen_widget_ids: set[int] = set()
@@ -1082,7 +1284,23 @@ class Mastui(App):
                 seen_widget_ids.add(widget_identity)
 
                 original_status = post_widget.post.get("reblog") or post_widget.post
-                if original_status and str(original_status.get("id")) == status_id:
+                if not original_status:
+                    continue
+                widget_remote_host = getattr(post_widget, "remote_host", None)
+                if status_uri and (
+                    original_status.get("uri") == status_uri
+                    or original_status.get("url") == status_uri
+                ):
+                    matches.append(post_widget)
+                    continue
+                if widget_remote_host is None and remote_host is None:
+                    if str(original_status.get("id")) == status_id:
+                        matches.append(post_widget)
+                elif (
+                    widget_remote_host == remote_host
+                    and remote_host is not None
+                    and str(original_status.get("id")) == status_id
+                ):
                     matches.append(post_widget)
         return matches
 
@@ -1142,7 +1360,12 @@ class Mastui(App):
             return
         self.pause_timers()
         self.push_screen(
-            ProfileScreen(message.account_id, self.api), self.on_profile_screen_dismiss
+            ProfileScreen(
+                message.account_id,
+                self.api,
+                account_query=message.account_query,
+            ),
+            self.on_profile_screen_dismiss,
         )
 
     @on(ViewHashtag)

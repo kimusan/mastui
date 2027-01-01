@@ -1,4 +1,9 @@
 from mastodon import Mastodon, MastodonError
+from mastodon.errors import (
+    MastodonAPIError,
+    MastodonNotFoundError,
+    MastodonUnauthorizedError,
+)
 from requests import Session
 from requests.exceptions import RequestException
 import logging
@@ -19,6 +24,66 @@ def get_api(config_obj):
             mastodon_version="4.0.0",
         )
     return None
+
+
+def get_public_api(host: str, ssl_verify: bool = True, request_timeout: float = 15.0):
+    """Initializes and returns an unauthenticated Mastodon API client for a remote host."""
+    s = Session()
+    s.verify = ssl_verify
+    return Mastodon(
+        api_base_url=f"https://{host}",
+        session=s,
+        mastodon_version="4.0.0",
+        request_timeout=request_timeout,
+    )
+
+
+def verify_remote_timeline(
+    host: str, local_only: bool = True, ssl_verify: bool = True
+) -> tuple[bool, str | None]:
+    """Verify that a remote server exposes an accessible public timeline."""
+    try:
+        api = get_public_api(host, ssl_verify=ssl_verify, request_timeout=10.0)
+        posts = api.timeline_public(local=local_only, limit=1)
+        if not isinstance(posts, list):
+            return (
+                False,
+                f"Unexpected response from '{host}' when fetching its public timeline.",
+            )
+        return True, None
+    except MastodonUnauthorizedError:
+        return (
+            False,
+            f"'{host}' requires authentication to view its public timeline.",
+        )
+    except MastodonNotFoundError:
+        return (
+            False,
+            f"Public timeline endpoint not found on '{host}'. Is it a Mastodon server?",
+        )
+    except MastodonAPIError as e:
+        log.warning(
+            "Mastodon API error verifying remote timeline on '%s': %s", host, e
+        )
+        status_code = e.args[1] if len(e.args) > 1 else None
+        if status_code in (401, 403):
+            return (
+                False,
+                f"'{host}' does not allow unauthenticated public timeline access.",
+            )
+        return False, f"Server '{host}' returned an API error: {e}"
+    except MastodonError as e:
+        log.warning("Mastodon error verifying remote timeline on '%s': %s", host, e)
+        msg = str(e)
+        if "Expecting value" in msg:
+            return (
+                False,
+                f"Could not parse response from '{host}'. It may not be a Mastodon server.",
+            )
+        return False, f"Could not verify '{host}': {msg}"
+    except (RequestException, OSError, ValueError, TypeError) as e:
+        log.warning("Network error verifying remote timeline on '%s': %s", host, e)
+        return False, f"Could not connect to '{host}': {e}"
 
 
 def login(host, client_id, client_secret, auth_code, ssl_verify=True):

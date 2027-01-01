@@ -3,15 +3,29 @@ from textual.widget import Widget
 
 class PostStatusUpdate(Message):
     """A message to update a post's status."""
-    def __init__(self, post_data: dict) -> None:
+    def __init__(
+        self,
+        post_data: dict,
+        source_post_id: str | None = None,
+        source_uri: str | None = None,
+    ) -> None:
         self.post_data = post_data
+        self.source_post_id = source_post_id
+        self.source_uri = source_uri
         super().__init__()
 
 
 class ActionFailed(Message):
     """A message to indicate that an action failed."""
-    def __init__(self, post_id: str) -> None:
+    def __init__(
+        self,
+        post_id: str,
+        remote_host: str | None = None,
+        status_uri: str | None = None,
+    ) -> None:
         self.post_id = post_id
+        self.remote_host = remote_host
+        self.status_uri = status_uri
         super().__init__()
 
 
@@ -44,8 +58,11 @@ class TimelineUpdate(Message):
 
 class ViewProfile(Message):
     """A message to view a user's profile."""
-    def __init__(self, account_id: str) -> None:
+    def __init__(
+        self, account_id: str | None, account_query: str | None = None
+    ) -> None:
         self.account_id = account_id
+        self.account_query = account_query
         super().__init__()
 
 
@@ -72,11 +89,21 @@ class ConversationRead(Message):
 
 class VoteOnPoll(Message):
     """A message to vote on a poll."""
-    def __init__(self, poll_id: str, choice: int, timeline_id: str, post_id: str) -> None:
+    def __init__(
+        self,
+        poll_id: str,
+        choice: int,
+        timeline_id: str,
+        post_id: str,
+        remote_host: str | None = None,
+        status_url: str | None = None,
+    ) -> None:
         self.poll_id = poll_id
         self.choice = choice
         self.timeline_id = timeline_id
         self.post_id = post_id
+        self.remote_host = remote_host
+        self.status_url = status_url
         super().__init__()
 
 

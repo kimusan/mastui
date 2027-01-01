@@ -22,10 +22,17 @@ class ProfileScreen(ModalScreen):
         ("escape", "dismiss", "Dismiss"),
     ]
 
-    def __init__(self, account_id: str, api, **kwargs) -> None:
+    def __init__(
+        self,
+        account_id: str | None,
+        api,
+        account_query: str | None = None,
+        **kwargs,
+    ) -> None:
         super().__init__(**kwargs)
         self.account_id = account_id
         self.api = api
+        self.account_query = account_query
         self.profile = None
         self._rendered_profile_id: str | None = None
         self._avatar_widget: ImageWidget | None = None
@@ -50,7 +57,19 @@ class ProfileScreen(ModalScreen):
     def load_profile(self):
         """Load the user profile."""
         try:
-            self.profile = self.api.account(self.account_id)
+            if self.account_query and self.profile is None:
+                results = self.api.search_v2(
+                    self.account_query, resolve=True, result_type="accounts"
+                )
+                accounts = results.get("accounts") or []
+                if not accounts:
+                    raise ValueError(
+                        f"Could not resolve account '{self.account_query}' on your home instance."
+                    )
+                self.profile = accounts[0]
+                self.account_id = self.profile["id"]
+            else:
+                self.profile = self.api.account(self.account_id)
             # Check relationship
             relationships = self.api.account_relationships([self.account_id])
             if relationships:
@@ -58,8 +77,10 @@ class ProfileScreen(ModalScreen):
             self.app.call_from_thread(self.render_profile)
         except Exception as e:
             log.error(f"Error loading profile: {e}", exc_info=True)
-            self.app.notify(f"Error loading profile: {e}", severity="error")
-            self.dismiss()
+            self.app.call_from_thread(
+                self.app.notify, f"Error loading profile: {e}", severity="error"
+            )
+            self.app.call_from_thread(self.dismiss)
 
     def render_profile(self):
         """Render the profile."""

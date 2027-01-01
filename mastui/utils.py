@@ -1,5 +1,6 @@
 import html2text
 import re
+from urllib.parse import urlparse
 from dateutil.parser import parse
 from bs4 import BeautifulSoup
 import logging
@@ -14,6 +15,44 @@ VISIBILITY_OPTIONS = [
 ]
 
 MARKDOWN_LINK_REGEX = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
+
+
+def clean_host(host_input: str) -> str:
+    """Clean and normalize a Mastodon instance hostname (optionally with port)."""
+    if not host_input:
+        return ""
+
+    host_input = host_input.strip()
+    if not host_input:
+        return ""
+
+    if "://" not in host_input:
+        host_input = "https://" + host_input
+
+    parsed_url = urlparse(host_input)
+    hostname = parsed_url.hostname
+    if not hostname or any(ch.isspace() for ch in hostname):
+        return ""
+
+    try:
+        port = parsed_url.port
+    except ValueError:
+        return ""
+
+    hostname = hostname.lower()
+    if port is not None:
+        return f"{hostname}:{port}"
+    return hostname
+
+
+def normalize_remote_acct(acct: str | None, remote_host: str | None) -> str:
+    """Ensure an account handle includes its domain when fetched from a remote server."""
+    if not acct:
+        return ""
+    cleaned = acct.lstrip("@")
+    if "@" not in cleaned and remote_host:
+        return f"{cleaned}@{remote_host}"
+    return cleaned
 
 
 def markdown_links_to_html(text: str) -> str:

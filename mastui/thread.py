@@ -4,6 +4,7 @@ from textual.containers import VerticalScroll, Container
 from textual.events import Key
 from mastui.widgets import Post, LikePost, BoostPost
 from mastui.filters import is_status_hidden_by_filter
+from mastui.mastodon_api import get_public_api
 from mastui.reply import ReplyScreen
 from mastui.url_selector import URLSelectorScreen
 import logging
@@ -23,16 +24,21 @@ class ThreadScreen(ModalScreen):
         ("x", "show_urls", "Show URLs"),
     ]
 
-    def __init__(self, post_id: str, api, **kwargs) -> None:
+    def __init__(
+        self, post_id: str, api, remote_host: str | None = None, **kwargs
+    ) -> None:
         super().__init__(**kwargs)
         self.post_id = post_id
         self.api = api
+        self.remote_host = remote_host
         self.selected_item = None
         self._rendering = False
 
     def compose(self):
         with Container(id="thread-dialog") as td:
-            td.border_title = "Thread View"
+            td.border_title = (
+                f"Thread View ({self.remote_host})" if self.remote_host else "Thread View"
+            )
             yield VerticalScroll(
                 Static("Loading thread...", classes="status-message"),
                 id="thread-container",
@@ -48,13 +54,23 @@ class ThreadScreen(ModalScreen):
     def load_thread(self):
         """Load the thread context."""
         try:
-            context = self.api.status_context(self.post_id)
-            main_post_data = self.api.status(self.post_id)
+            read_api = (
+                get_public_api(
+                    self.remote_host,
+                    ssl_verify=getattr(self.app, "ssl_verify", True),
+                )
+                if self.remote_host
+                else self.api
+            )
+            context = read_api.status_context(self.post_id)
+            main_post_data = read_api.status(self.post_id)
             self.app.call_from_thread(self.render_thread, context, main_post_data)
         except Exception as e:
             log.error(f"Error loading thread: {e}", exc_info=True)
-            self.app.notify(f"Error loading thread: {e}", severity="error")
-            self.dismiss()
+            self.app.call_from_thread(
+                self.app.notify, f"Error loading thread: {e}", severity="error"
+            )
+            self.app.call_from_thread(self.dismiss)
 
     def render_thread(self, context, main_post_data):
         """Render the thread."""
@@ -74,7 +90,9 @@ class ThreadScreen(ModalScreen):
                 for post in ancestors:
                     if is_status_hidden_by_filter(post.get("reblog") or post):
                         continue
-                    container.mount(Post(post, timeline_id="thread"))
+                    container.mount(
+                        Post(post, timeline_id="thread", remote_host=self.remote_host)
+                    )
                     mounted_posts += 1
 
                 if is_status_hidden_by_filter(main_post_data.get("reblog") or main_post_data):
@@ -85,7 +103,11 @@ class ThreadScreen(ModalScreen):
                         )
                     )
                 else:
-                    main_post = Post(main_post_data, timeline_id="thread")
+                    main_post = Post(
+                        main_post_data,
+                        timeline_id="thread",
+                        remote_host=self.remote_host,
+                    )
                     main_post.add_class("main-post")
                     container.mount(main_post)
                     mounted_posts += 1
@@ -93,7 +115,9 @@ class ThreadScreen(ModalScreen):
                 for post in descendants:
                     if is_status_hidden_by_filter(post.get("reblog") or post):
                         continue
-                    reply_post = Post(post, timeline_id="thread")
+                    reply_post = Post(
+                        post, timeline_id="thread", remote_host=self.remote_host
+                    )
                     reply_post.add_class("reply-post")
                     container.mount(reply_post)
                     mounted_posts += 1
@@ -171,7 +195,11 @@ class ThreadScreen(ModalScreen):
             self.selected_item.show_spinner()
             self.post_message(
                 LikePost(
-                    status_to_action["id"], status_to_action.get("favourited", False)
+                    status_to_action["id"],
+                    status_to_action.get("favourited", False),
+                    remote_host=self.remote_host,
+                    status_url=status_to_action.get("url")
+                    or status_to_action.get("uri"),
                 )
             )
 
@@ -186,7 +214,15 @@ class ThreadScreen(ModalScreen):
                 )
                 return
             self.selected_item.show_spinner()
-            self.post_message(BoostPost(status_to_action["id"], status_to_action.get("reblogged", False)))
+            self.post_message(
+                BoostPost(
+                    status_to_action["id"],
+                    status_to_action.get("reblogged", False),
+                    remote_host=self.remote_host,
+                    status_url=status_to_action.get("url")
+                    or status_to_action.get("uri"),
+                )
+            )
 
     def action_reply_to_post(self):
         if isinstance(self.selected_item, Post):
@@ -194,6 +230,9 @@ class ThreadScreen(ModalScreen):
                 self.selected_item.post.get("reblog") or self.selected_item.post
             )
             if post_to_reply_to:
+                if self.remote_host:
+                    self.app.open_remote_reply(post_to_reply_to, self.remote_host)
+                    return
                 self.app.push_screen(
                     ReplyScreen(
                         post_to_reply_to, max_characters=self.app.max_characters

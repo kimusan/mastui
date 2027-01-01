@@ -9,10 +9,16 @@ from textual.widgets import (
     Collapsible,
     ListView,
     ListItem,
+    LoadingIndicator,
 )
 from textual.containers import Grid, Vertical, Horizontal
 from textual import on
 
+from mastui.config import (
+    MAX_REMOTE_TIMELINES,
+    make_remote_timeline_id,
+    normalize_remote_timeline_entry,
+)
 from mastui.keybind_screen import KeybindScreen
 from mastui.languages import (
     LANGUAGE_SELECT_BLANK,
@@ -22,6 +28,8 @@ from mastui.languages import (
     normalize_language_code,
 )
 from mastui.filter_screen import FiltersScreen
+from mastui.mastodon_api import verify_remote_timeline
+from mastui.utils import clean_host
 
 
 class LanguageRow(ListItem):
@@ -58,21 +66,51 @@ class LanguageRow(ListItem):
                 )
 
 
+class RemoteTimelineRow(ListItem):
+    """Visual row for a verified remote Mastodon timeline."""
+
+    def __init__(self, entry: dict) -> None:
+        super().__init__(classes="remote-row-item")
+        self.can_focus = False
+        self.entry = entry
+
+    def compose(self):
+        scope_label = "Local" if self.entry.get("scope", "local") == "local" else "Federated"
+        status_label = "Enabled" if self.entry.get("enabled", True) else "Hidden"
+        with Horizontal(classes="remote-row"):
+            yield Label(
+                f"{self.entry['host']} ({scope_label}) [{status_label}]",
+                classes="remote-row-label",
+            )
+            with Horizontal(classes="remote-row-actions"):
+                yield Button(
+                    "x",
+                    id=f"remote_remove__{self.entry['id']}",
+                    classes="remote-row-button",
+                    compact=True,
+                )
+
+
 class ConfigScreen(ModalScreen):
     """A modal screen for changing settings."""
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.language_codes: list[str] = []
+        self.remote_timelines: list[dict] = []
+        self._verifying_remote: bool = False
 
     def compose(self):
         config = self.app.config  # Use the app's config object
         self.language_codes = list(config.post_languages) or get_default_language_codes()
+        self.remote_timelines = [
+            dict(entry) for entry in getattr(config, "remote_timelines", [])
+        ]
         with Vertical(id="config-dialog") as d:
             d.border_title = "Mastui Options"
 
             with Collapsible(title="Timeline Visibility"):
-                with Grid(classes="config-group-body"):
+                with Grid(classes="config-group-body", id="timeline_visibility_grid"):
                     yield Label("Enable Home timeline?", classes="config-label")
                     yield Switch(
                         value=config.home_timeline_enabled, id="home_timeline_enabled"
@@ -108,14 +146,53 @@ class ConfigScreen(ModalScreen):
                     )
                     yield Static()  # Spacer
 
-                    yield Label("Force single-column mode?", classes="config-label")
+                    for widget in self._remote_visibility_widgets():
+                        yield widget
+
+                    yield Label(
+                        "Force single-column mode?",
+                        classes="config-label",
+                        id="force_single_column_label",
+                    )
                     yield Switch(
                         value=config.force_single_column, id="force_single_column"
                     )
                     yield Static() # Spacer
 
+            with Collapsible(title="Remote Timelines"):
+                with Vertical(classes="language-config-group"):
+                    yield Static(
+                        f"Add public timelines from other Mastodon servers (max {MAX_REMOTE_TIMELINES}). "
+                        "Toggle their visibility under Timeline Visibility.",
+                        classes="language-help-text",
+                    )
+                    with ListView(id="remote_timelines_list"):
+                        for row in self._remote_timeline_row_widgets():
+                            yield row
+                    with Horizontal(id="remote_add_controls"):
+                        yield Input(
+                            placeholder="e.g. fosstodon.org",
+                            id="remote_host_input",
+                        )
+                        yield Select(
+                            [("Local", "local"), ("Federated", "federated")],
+                            value="local",
+                            allow_blank=False,
+                            id="remote_scope_select",
+                        )
+                        yield Button(
+                            "Verify & Add",
+                            variant="primary",
+                            id="remote_add_button",
+                        )
+                    with Horizontal(id="remote_status_row"):
+                        yield LoadingIndicator(
+                            id="remote_verify_spinner", classes="hidden"
+                        )
+                        yield Static("", id="remote_verify_status")
+
             with Collapsible(title="Auto-Refresh (in minutes)"):
-                with Grid(classes="config-group-body"):
+                with Grid(classes="config-group-body", id="auto_refresh_grid"):
                     yield Label("Auto-refresh home?", classes="config-label")
                     yield Switch(value=config.home_auto_refresh, id="home_auto_refresh")
                     yield Input(
@@ -148,6 +225,9 @@ class ConfigScreen(ModalScreen):
                         str(config.federated_auto_refresh_interval),
                         id="federated_auto_refresh_interval",
                     )
+
+                    for widget in self._remote_refresh_widgets():
+                        yield widget
 
             with Collapsible(title="Images & Cache"):
                 with Grid(classes="config-group-body"):
@@ -217,6 +297,10 @@ class ConfigScreen(ModalScreen):
                 yield Button("Save", variant="primary", id="save")
                 yield Button("Cancel", id="cancel")
 
+    @on(Input.Submitted, "#remote_host_input")
+    def on_remote_host_submitted(self) -> None:
+        self._start_remote_timeline_verification()
+
     def on_button_pressed(self, event: Button.Pressed) -> None:
         button_id = event.button.id
         if button_id == "save":
@@ -228,6 +312,11 @@ class ConfigScreen(ModalScreen):
             )
         elif button_id == "manage_filters":
             self.app.push_screen(FiltersScreen(self.app.api))
+        elif button_id == "remote_add_button":
+            self._start_remote_timeline_verification()
+        elif button_id and button_id.startswith("remote_remove__"):
+            remote_id = button_id.split("remote_remove__", 1)[1]
+            self._remove_remote_timeline(remote_id)
         elif button_id == "language_add_button":
             self._add_language_from_controls()
         elif button_id == "language_reset_button":
@@ -256,6 +345,203 @@ class ConfigScreen(ModalScreen):
     def on_switch_changed(self, event: Switch.Changed) -> None:
         if event.switch.id == "auto_prune_cache" and event.value:
             self.app.prune_cache()
+        elif event.switch.id and event.switch.id.startswith("remote_vis__"):
+            remote_id = event.switch.id.split("remote_vis__", 1)[1]
+            for entry in self.remote_timelines:
+                if entry["id"] == remote_id:
+                    entry["enabled"] = bool(event.value)
+                    break
+            self._render_remote_timeline_rows()
+
+    def _remote_timeline_row_widgets(self):
+        if not self.remote_timelines:
+            empty_item = ListItem(
+                Static(
+                    "No remote timelines configured yet.",
+                    classes="language-empty",
+                )
+            )
+            empty_item.disabled = True
+            yield empty_item
+            return
+        for entry in self.remote_timelines:
+            yield RemoteTimelineRow(entry)
+
+    def _remote_visibility_widgets(self):
+        for entry in self.remote_timelines:
+            scope_label = "Local" if entry.get("scope", "local") == "local" else "Federated"
+            yield Label(
+                f"Enable {entry['host']} ({scope_label})?",
+                classes="config-label remote-vis-item",
+            )
+            yield Switch(
+                value=entry.get("enabled", True),
+                id=f"remote_vis__{entry['id']}",
+                classes="remote-vis-item",
+            )
+            yield Static(classes="remote-vis-item")
+
+    def _remote_refresh_widgets(self):
+        for entry in self.remote_timelines:
+            scope_label = "Local" if entry.get("scope", "local") == "local" else "Federated"
+            yield Label(
+                f"Auto-refresh {entry['host']} ({scope_label})?",
+                classes="config-label remote-refresh-item",
+            )
+            yield Switch(
+                value=entry.get("auto_refresh", True),
+                id=f"remote_refresh__{entry['id']}",
+                classes="remote-refresh-item",
+            )
+            yield Input(
+                str(entry.get("auto_refresh_interval", 2.0)),
+                id=f"remote_interval__{entry['id']}",
+                classes="remote-refresh-item",
+            )
+
+    def _sync_remote_controls_to_state(self) -> None:
+        """Read current switch and interval inputs into self.remote_timelines."""
+        for entry in self.remote_timelines:
+            rid = entry["id"]
+            try:
+                entry["enabled"] = bool(
+                    self.query_one(f"#remote_vis__{rid}", Switch).value
+                )
+            except Exception:  # nosec B110 - control may not be mounted during updates
+                pass
+            try:
+                entry["auto_refresh"] = bool(
+                    self.query_one(f"#remote_refresh__{rid}", Switch).value
+                )
+            except Exception:  # nosec B110
+                pass
+            try:
+                raw_val = self.query_one(f"#remote_interval__{rid}", Input).value
+                parsed = round(float(raw_val), 2)
+                if parsed > 0:
+                    entry["auto_refresh_interval"] = parsed
+            except Exception:  # nosec B110
+                pass
+
+    def _render_remote_timeline_rows(self) -> None:
+        list_view = self.query_one("#remote_timelines_list", ListView)
+        for child in list(list_view.children):
+            child.remove()
+        for row in self._remote_timeline_row_widgets():
+            list_view.mount(row)
+
+    def _render_remote_visibility_and_refresh(self) -> None:
+        vis_grid = self.query_one("#timeline_visibility_grid", Grid)
+        for widget in list(vis_grid.query(".remote-vis-item")):
+            widget.remove()
+        anchor = self.query_one("#force_single_column_label", Label)
+        for widget in self._remote_visibility_widgets():
+            vis_grid.mount(widget, before=anchor)
+
+        refresh_grid = self.query_one("#auto_refresh_grid", Grid)
+        for widget in list(refresh_grid.query(".remote-refresh-item")):
+            widget.remove()
+        for widget in self._remote_refresh_widgets():
+            refresh_grid.mount(widget)
+
+    def _set_remote_verify_state(self, verifying: bool, message: str = "") -> None:
+        self._verifying_remote = verifying
+        spinner = self.query_one("#remote_verify_spinner", LoadingIndicator)
+        spinner.set_class(not verifying, "hidden")
+        self.query_one("#remote_verify_status", Static).update(message)
+        self.query_one("#remote_add_button", Button).disabled = verifying
+
+    def _start_remote_timeline_verification(self) -> None:
+        if self._verifying_remote:
+            return
+        self._sync_remote_controls_to_state()
+
+        if len(self.remote_timelines) >= MAX_REMOTE_TIMELINES:
+            msg = f"Maximum of {MAX_REMOTE_TIMELINES} remote timelines reached."
+            self.query_one("#remote_verify_status", Static).update(msg)
+            self.app.notify(msg, severity="warning")
+            return
+
+        host_input = self.query_one("#remote_host_input", Input)
+        scope_select = self.query_one("#remote_scope_select", Select)
+        host = clean_host(host_input.value)
+        scope = str(scope_select.value or "local")
+
+        if not host:
+            msg = "Please enter a valid Mastodon server hostname."
+            self.query_one("#remote_verify_status", Static).update(msg)
+            self.app.notify(msg, severity="warning")
+            return
+
+        home_host = clean_host(getattr(self.app.config, "mastodon_host", "") or "")
+        if home_host and host == home_host:
+            msg = f"{host} is your home instance — enable Local or Federated above instead."
+            self.query_one("#remote_verify_status", Static).update(msg)
+            self.app.notify(msg, severity="warning")
+            return
+
+        candidate_id = make_remote_timeline_id(host, scope)
+        if any(item["id"] == candidate_id for item in self.remote_timelines):
+            scope_label = "Local" if scope == "local" else "Federated"
+            msg = f"{host} ({scope_label}) is already added."
+            self.query_one("#remote_verify_status", Static).update(msg)
+            self.app.notify(msg, severity="warning")
+            return
+
+        self._set_remote_verify_state(True, f"Verifying {host}...")
+        ssl_verify = getattr(self.app, "ssl_verify", True)
+
+        def worker():
+            ok, err = verify_remote_timeline(
+                host, local_only=(scope == "local"), ssl_verify=ssl_verify
+            )
+            self.app.call_from_thread(self._on_remote_verified, host, scope, ok, err)
+
+        self.run_worker(worker, thread=True, exclusive=True)
+
+    def _on_remote_verified(
+        self, host: str, scope: str, ok: bool, error: str | None
+    ) -> None:
+        if not self.is_mounted:
+            return
+        if not ok:
+            err_msg = error or f"Could not verify {host}."
+            self._set_remote_verify_state(False, err_msg)
+            self.app.notify(err_msg, severity="error")
+            return
+
+        if len(self.remote_timelines) >= MAX_REMOTE_TIMELINES:
+            msg = f"Maximum of {MAX_REMOTE_TIMELINES} remote timelines reached."
+            self._set_remote_verify_state(False, msg)
+            self.app.notify(msg, severity="warning")
+            return
+
+        entry = normalize_remote_timeline_entry(
+            {
+                "host": host,
+                "scope": scope,
+                "enabled": True,
+                "auto_refresh": True,
+                "auto_refresh_interval": 2.0,
+            }
+        )
+        if entry and not any(item["id"] == entry["id"] for item in self.remote_timelines):
+            self.remote_timelines.append(entry)
+        self.query_one("#remote_host_input", Input).value = ""
+        self._render_remote_timeline_rows()
+        self._render_remote_visibility_and_refresh()
+        scope_label = "Local" if scope == "local" else "Federated"
+        self._set_remote_verify_state(False, f"Verified and added {host} ({scope_label}).")
+        self.app.notify(f"Added {host} ({scope_label}).", severity="information")
+
+    def _remove_remote_timeline(self, remote_id: str) -> None:
+        self._sync_remote_controls_to_state()
+        self.remote_timelines = [
+            item for item in self.remote_timelines if item["id"] != remote_id
+        ]
+        self._render_remote_timeline_rows()
+        self._render_remote_visibility_and_refresh()
+        self.query_one("#remote_verify_status", Static).update("")
 
     def _language_row_widgets(self):
         if not self.language_codes:
@@ -382,5 +668,17 @@ class ConfigScreen(ModalScreen):
                 severity="warning",
             )
         config.post_languages = list(self.language_codes)
+
+        self._sync_remote_controls_to_state()
+        previous_remote_ids = {
+            item["id"] for item in getattr(config, "remote_timelines", [])
+        }
+        new_remote_ids = {item["id"] for item in self.remote_timelines}
+        removed_ids = previous_remote_ids - new_remote_ids
+        config.remote_timelines = [dict(item) for item in self.remote_timelines]
+        cache = getattr(self.app, "cache", None)
+        if cache and removed_ids:
+            for removed_id in removed_ids:
+                cache.delete_timeline(removed_id)
         
         config.save_config()

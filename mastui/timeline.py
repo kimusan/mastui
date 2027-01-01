@@ -6,6 +6,7 @@ from mastui.widgets import Post, Notification, GapIndicator, ConversationSummary
 from mastui.messages import TimelineUpdate, ViewConversation
 from mastui.timeline_content import TimelineContent
 from mastui.filters import is_notification_hidden_by_filter, is_status_hidden_by_filter
+from mastui.mastodon_api import get_public_api
 from mastodon import MastodonNetworkError
 import logging
 from datetime import datetime, timezone, timedelta
@@ -16,13 +17,32 @@ MAX_POSTS_IN_UI = 70
 INITIAL_RENDER_LIMIT = 20
 
 
+def _is_newer_post_id(candidate: str, current: str) -> bool:
+    """Compare two status IDs, handling both numeric snowflakes and string IDs."""
+    cand_s = str(candidate)
+    curr_s = str(current)
+    if cand_s.isdigit() and curr_s.isdigit():
+        return int(cand_s) > int(curr_s)
+    return cand_s > curr_s
+
+
 class Timeline(Static, can_focus=True):
     """A widget to display a single timeline."""
 
-    def __init__(self, title, posts_data=None, **kwargs):
+    def __init__(
+        self,
+        title,
+        posts_data=None,
+        remote_host: str | None = None,
+        remote_scope: str = "local",
+        **kwargs,
+    ):
         super().__init__(**kwargs)
         self.title = title
         self.posts_data = posts_data
+        self.remote_host = remote_host
+        self.remote_scope = remote_scope
+        self._remote_api = None
         self.post_ids = set()
         self.latest_post_id = None
         self.oldest_post_id = None
@@ -58,15 +78,22 @@ class Timeline(Static, can_focus=True):
 
     def resume_timers(self):
         """Resumes the auto-refresh timer."""
-        auto_refresh = getattr(self.app.config, f"{self.id}_auto_refresh", False)
+        if self.remote_host and hasattr(self.app.config, "get_remote_timeline"):
+            remote_cfg = self.app.config.get_remote_timeline(self.id)
+            auto_refresh = bool(remote_cfg and remote_cfg.get("auto_refresh", True))
+            interval = (
+                remote_cfg.get("auto_refresh_interval", 2.0) if remote_cfg else 60
+            )
+        else:
+            auto_refresh = getattr(self.app.config, f"{self.id}_auto_refresh", False)
+            interval = getattr(
+                self.app.config, f"{self.id}_auto_refresh_interval", 60
+            )
         if auto_refresh:
             if hasattr(self, "refresh_timer"):
                 self.refresh_timer.resume()
                 log.debug(f"Resumed auto-refresh timer for {self.id}")
             else:
-                interval = getattr(
-                    self.app.config, f"{self.id}_auto_refresh_interval", 60
-                )
                 self.refresh_timer = self.set_interval(
                     interval * 60, self.refresh_posts
                 )
@@ -229,12 +256,56 @@ class Timeline(Static, can_focus=True):
         return None
 
     def fetch_posts(self, since_id=None, max_id=None, limit=None):
-        api = self.app.api
         posts = []
+        if limit is None:
+            limit = 20 if since_id or max_id else 10
+
+        if self.remote_host:
+            try:
+                app = self.app
+            except NoActiveAppError:
+                app = None
+            try:
+                if self._remote_api is None:
+                    self._remote_api = get_public_api(
+                        self.remote_host,
+                        ssl_verify=getattr(app, "ssl_verify", True) if app else True,
+                    )
+                log.info(
+                    f"Fetching posts for {self.id} ({self.remote_host}, {self.remote_scope}) "
+                    f"since_id={since_id} max_id={max_id} limit={limit}"
+                )
+                posts = self._remote_api.timeline_public(
+                    local=(self.remote_scope == "local"),
+                    since_id=since_id,
+                    max_id=max_id,
+                    limit=limit,
+                )
+                log.info(f"Fetched {len(posts)} new posts for {self.id}")
+            except MastodonNetworkError as e:
+                log.error(
+                    f"Network error loading {self.id} timeline: {e}", exc_info=True
+                )
+                if app is not None:
+                    app.call_from_thread(
+                        app.notify,
+                        f"Connection to {self.remote_host} timed out. Will retry.",
+                        severity="error",
+                        timeout=10,
+                    )
+            except Exception as e:
+                log.error(f"Error loading {self.id} timeline: {e}", exc_info=True)
+                if app is not None:
+                    app.call_from_thread(
+                        app.notify,
+                        f"Error loading {self.title}: {e}",
+                        severity="error",
+                    )
+            return posts
+
+        api = self.app.api
         if api:
             try:
-                if limit is None:
-                    limit = 20 if since_id or max_id else 10
                 log.info(
                     f"Fetching posts for {self.id} since id {since_id} max_id {max_id} limit {limit}"
                 )
@@ -297,7 +368,7 @@ class Timeline(Static, can_focus=True):
 
         if is_initial_load and not posts_data:
             log.info(f"No posts to render for {self.id} on initial load.")
-            if self.id == "home" or self.id == "federated":
+            if self.id in ("home", "local", "federated") or self.remote_host:
                 self.content_container.mount(
                     Static(f"{self.title} timeline is empty.", classes="status-message")
                 )
@@ -323,17 +394,17 @@ class Timeline(Static, can_focus=True):
             posts_data = posts_data[:INITIAL_RENDER_LIMIT]
 
         if posts_data:
-            new_latest_post_id_str = posts_data[0]["id"]
+            new_latest_post_id_str = str(posts_data[0]["id"])
             if self.latest_post_id is None:
                 self.latest_post_id = new_latest_post_id_str
-            elif int(new_latest_post_id_str) > int(self.latest_post_id):
+            elif _is_newer_post_id(new_latest_post_id_str, self.latest_post_id):
                 self.latest_post_id = new_latest_post_id_str
             log.info(f"New latest post for {self.id} is {self.latest_post_id}")
 
-            new_oldest_post_id_str = posts_data[-1]["id"]
+            new_oldest_post_id_str = str(posts_data[-1]["id"])
             if self.oldest_post_id is None:
                 self.oldest_post_id = new_oldest_post_id_str
-            elif int(new_oldest_post_id_str) < int(self.oldest_post_id):
+            elif _is_newer_post_id(self.oldest_post_id, new_oldest_post_id_str):
                 self.oldest_post_id = new_oldest_post_id_str
             log.info(f"New oldest post for {self.id} is {self.oldest_post_id}")
 
@@ -362,12 +433,20 @@ class Timeline(Static, can_focus=True):
             elif self.id == "direct":
                 widget_id = f"conv-{item['id']}"
             else:
-                widget_id = f"post-{item['id']}"
+                safe_id = str(item["id"]).replace(".", "_").replace(":", "_")
+                widget_id = f"post-{safe_id}"
 
             if widget_id not in self.post_ids:
                 self.post_ids.add(widget_id)
-                if self.id == "home" or self.id == "federated" or self.id == "local":
-                    new_widgets.append(Post(item, timeline_id=self.id, id=widget_id))
+                if self.id in ("home", "federated", "local") or self.remote_host:
+                    new_widgets.append(
+                        Post(
+                            item,
+                            timeline_id=self.id,
+                            remote_host=self.remote_host,
+                            id=widget_id,
+                        )
+                    )
                 elif self.id == "notifications":
                     new_widgets.append(Notification(item, id=widget_id))
                 elif self.id == "direct":
@@ -585,6 +664,16 @@ class Timelines(Static):
             yield Timeline("Notifications", id="notifications")
         if self.app.config.federated_timeline_enabled:
             yield Timeline("Federated", id="federated")
+        for remote in getattr(self.app.config, "remote_timelines", []):
+            if remote.get("enabled", True):
+                scope = remote.get("scope", "local")
+                scope_label = "Local" if scope == "local" else "Federated"
+                yield Timeline(
+                    f"{remote['host']} ({scope_label})",
+                    id=remote["id"],
+                    remote_host=remote["host"],
+                    remote_scope=scope,
+                )
         if self.app.config.direct_timeline_enabled:
             yield Timeline("Direct Messages", id="direct")
 

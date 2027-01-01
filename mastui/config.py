@@ -1,14 +1,55 @@
 from pathlib import Path
 from dotenv import dotenv_values
+import json
 import logging
 import os
+import re
 
 from mastui.languages import (
     dedupe_language_codes,
     get_default_language_codes,
 )
+from mastui.utils import clean_host
 
 log = logging.getLogger(__name__)
+
+MAX_REMOTE_TIMELINES = 5
+REMOTE_TIMELINE_SCOPES = ("local", "federated")
+
+
+def make_remote_timeline_id(host: str, scope: str = "local") -> str:
+    """Create a deterministic, Textual-safe widget ID for a remote timeline."""
+    normalized_host = clean_host(host) or host.strip().lower()
+    sanitized_host = re.sub(r"[^a-zA-Z0-9_-]", "_", normalized_host)
+    normalized_scope = scope if scope in REMOTE_TIMELINE_SCOPES else "local"
+    return f"remote-{sanitized_host}-{normalized_scope}"
+
+
+def normalize_remote_timeline_entry(entry: dict) -> dict | None:
+    """Normalize and validate a remote timeline configuration dictionary."""
+    if not isinstance(entry, dict):
+        return None
+    host = clean_host(str(entry.get("host", "")))
+    if not host:
+        return None
+    scope = str(entry.get("scope", "local")).lower()
+    if scope not in REMOTE_TIMELINE_SCOPES:
+        scope = "local"
+    try:
+        interval = round(float(entry.get("auto_refresh_interval", 2.0)), 2)
+    except (TypeError, ValueError):
+        interval = 2.0
+    if interval <= 0:
+        interval = 2.0
+
+    return {
+        "id": make_remote_timeline_id(host, scope),
+        "host": host,
+        "scope": scope,
+        "enabled": bool(entry.get("enabled", True)),
+        "auto_refresh": bool(entry.get("auto_refresh", True)),
+        "auto_refresh_interval": interval,
+    }
 
 
 def _restrict_file_permissions(path: Path) -> None:
@@ -92,6 +133,70 @@ class Config:
             parsed_languages = get_default_language_codes()
         self.post_languages = parsed_languages
 
+        self.remote_timelines_file = self.profile_path / "remote_timelines.json"
+        self.remote_timelines: list[dict] = self._load_remote_timelines()
+
+    def _load_remote_timelines(self) -> list[dict]:
+        """Load configured remote timelines from the profile directory."""
+        if not self.remote_timelines_file.exists():
+            return []
+        try:
+            with open(self.remote_timelines_file, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+        except (OSError, json.JSONDecodeError) as e:
+            log.warning(
+                "Could not read remote timelines from %s: %s",
+                self.remote_timelines_file,
+                e,
+            )
+            return []
+        if not isinstance(raw, list):
+            return []
+        result: list[dict] = []
+        seen_ids: set[str] = set()
+        for entry in raw:
+            normalized = normalize_remote_timeline_entry(entry)
+            if not normalized:
+                continue
+            if normalized["id"] in seen_ids:
+                continue
+            seen_ids.add(normalized["id"])
+            result.append(normalized)
+            if len(result) >= MAX_REMOTE_TIMELINES:
+                break
+        return result
+
+    def save_remote_timelines(self) -> None:
+        """Persist configured remote timelines to the profile directory."""
+        normalized: list[dict] = []
+        seen_ids: set[str] = set()
+        for entry in self.remote_timelines:
+            item = normalize_remote_timeline_entry(entry)
+            if not item or item["id"] in seen_ids:
+                continue
+            seen_ids.add(item["id"])
+            normalized.append(item)
+            if len(normalized) >= MAX_REMOTE_TIMELINES:
+                break
+        self.remote_timelines = normalized
+        try:
+            self.profile_path.mkdir(parents=True, exist_ok=True)
+            with open(self.remote_timelines_file, "w", encoding="utf-8") as f:
+                json.dump(self.remote_timelines, f, indent=2)
+        except OSError as e:
+            log.error(
+                "Could not save remote timelines to %s: %s",
+                self.remote_timelines_file,
+                e,
+            )
+
+    def get_remote_timeline(self, timeline_id: str) -> dict | None:
+        """Look up a configured remote timeline by its timeline ID."""
+        for entry in self.remote_timelines:
+            if entry.get("id") == timeline_id:
+                return entry
+        return None
+
 
     def save_config(self):
         with open(self.env_file, "w") as f:
@@ -133,6 +238,7 @@ class Config:
             f.write(f"NOTIFICATIONS_POPUPS_FAVOURITES={'on' if self.notifications_popups_favourites else 'off'}\n")
             f.write(f"POST_LANGUAGES={','.join(self.post_languages)}\n")
         _restrict_file_permissions(self.env_file)
+        self.save_remote_timelines()
 
     def save_credentials(self, host, client_id, client_secret, access_token):
         self.mastodon_host = host

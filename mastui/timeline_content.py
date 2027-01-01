@@ -7,6 +7,7 @@ from mastui.thread import ThreadScreen
 from mastui.messages import ViewProfile, SelectPost
 from mastui.url_selector import URLSelectorScreen
 from mastui.confirm_dialog import ConfirmDeleteScreen
+from mastui.utils import normalize_remote_acct
 import logging
 
 log = logging.getLogger(__name__)
@@ -116,6 +117,28 @@ class TimelineContent(VerticalScroll):
                 return status.get("reblog") or status
         return None
 
+    def _remote_host_for_action(self) -> str | None:
+        """Return the source remote host if the selected post or timeline is remote."""
+        item_host = getattr(self.selected_item, "remote_host", None)
+        if item_host:
+            return item_host
+        return getattr(self.timeline, "remote_host", None)
+
+    def _is_own_status(self, status: dict, remote_host: str | None) -> bool:
+        """Check whether a status belongs to the currently logged-in home account."""
+        me = getattr(self.app, "me", None)
+        if not me:
+            return False
+        if remote_host:
+            config = getattr(self.app, "config", None)
+            home_host = getattr(config, "mastodon_host", None)
+            my_acct = normalize_remote_acct(me.get("acct"), home_host).lower()
+            author_acct = normalize_remote_acct(
+                status.get("account", {}).get("acct"), remote_host
+            ).lower()
+            return bool(my_acct and author_acct == my_acct)
+        return status.get("account", {}).get("id") == me.get("id")
+
     def _show_action_spinner(self):
         if self.selected_item and hasattr(self.selected_item, "show_spinner"):
             try:
@@ -128,9 +151,16 @@ class TimelineContent(VerticalScroll):
         if not status_to_action:
             self.app.notify("This item has no status to like.", severity="error")
             return
+        remote_host = self._remote_host_for_action()
+        status_url = status_to_action.get("url") or status_to_action.get("uri")
         self._show_action_spinner()
         self.timeline.post_message(
-            LikePost(status_to_action["id"], status_to_action.get("favourited", False))
+            LikePost(
+                status_to_action["id"],
+                status_to_action.get("favourited", False),
+                remote_host=remote_host,
+                status_url=status_url,
+            )
         )
 
     def boost_post(self):
@@ -138,9 +168,16 @@ class TimelineContent(VerticalScroll):
         if not status_to_action:
             self.app.notify("This item has no status to boost.", severity="error")
             return
+        remote_host = self._remote_host_for_action()
+        status_url = status_to_action.get("url") or status_to_action.get("uri")
         self._show_action_spinner()
         self.timeline.post_message(
-            BoostPost(status_to_action["id"], status_to_action.get("reblogged", False))
+            BoostPost(
+                status_to_action["id"],
+                status_to_action.get("reblogged", False),
+                remote_host=remote_host,
+                status_url=status_url,
+            )
         )
 
     def reply_to_post(self):
@@ -154,6 +191,10 @@ class TimelineContent(VerticalScroll):
                 post_to_reply_to = self.selected_item.notif.get("status")
 
         if post_to_reply_to:
+            remote_host = self._remote_host_for_action()
+            if remote_host:
+                self.app.open_remote_reply(post_to_reply_to, remote_host)
+                return
             self.app.push_screen(
                 ReplyScreen(
                     post_to_reply_to,
@@ -163,13 +204,21 @@ class TimelineContent(VerticalScroll):
                 self.app.on_reply_screen_dismiss
             )
         else:
+            self.app.resume_timers()
             self.app.notify("This item cannot be replied to.", severity="error")
 
     def edit_post(self):
         """Edit the selected post."""
         if isinstance(self.selected_item, Post):
             status = self.selected_item.post.get("reblog") or self.selected_item.post
-            if status["account"]["id"] == self.app.me["id"]:
+            remote_host = self._remote_host_for_action()
+            if remote_host:
+                self.app.notify(
+                    "Editing posts directly from a remote timeline is not supported. Switch to your Home timeline to edit your own posts.",
+                    severity="warning",
+                )
+                return
+            if self._is_own_status(status, remote_host):
                 self.app.action_edit_post()
             else:
                 self.app.notify("You can only edit your own posts.", severity="error")
@@ -182,7 +231,14 @@ class TimelineContent(VerticalScroll):
         if not status:
             self.app.notify("This item cannot be deleted.", severity="warning")
             return
-        if status["account"]["id"] != self.app.me["id"]:
+        remote_host = self._remote_host_for_action()
+        if remote_host:
+            self.app.notify(
+                "Deleting posts directly from a remote timeline is not supported. Switch to your Home timeline to delete your own posts.",
+                severity="warning",
+            )
+            return
+        if not self._is_own_status(status, remote_host):
             self.app.notify("You can only delete your own posts.", severity="error")
             return
 
@@ -200,8 +256,16 @@ class TimelineContent(VerticalScroll):
     def view_profile(self):
         if isinstance(self.selected_item, Post):
             status = self.selected_item.post.get("reblog") or self.selected_item.post
-            account_id = status["account"]["id"]
-            self.timeline.post_message(ViewProfile(account_id))
+            account = status["account"]
+            remote_host = self._remote_host_for_action()
+            account_query = None
+            if remote_host:
+                account_query = account.get("url") or (
+                    f"@{normalize_remote_acct(account.get('acct'), remote_host)}"
+                )
+            self.timeline.post_message(
+                ViewProfile(account["id"], account_query=account_query)
+            )
         elif isinstance(self.selected_item, Notification):
             account_id = self.selected_item.notif["account"]["id"]
             self.timeline.post_message(ViewProfile(account_id))
@@ -211,7 +275,10 @@ class TimelineContent(VerticalScroll):
             return
         if isinstance(self.selected_item, Post):
             status = self.selected_item.post.get("reblog") or self.selected_item.post
-            self.app.push_screen(ThreadScreen(status["id"], self.app.api))
+            remote_host = self._remote_host_for_action()
+            self.app.push_screen(
+                ThreadScreen(status["id"], self.app.api, remote_host=remote_host)
+            )
         elif isinstance(self.selected_item, Notification):
             if self.selected_item.notif["type"] in ["mention", "favourite", "reblog"]:
                 status = self.selected_item.notif.get("status")
