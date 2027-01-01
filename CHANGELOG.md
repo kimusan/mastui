@@ -8,6 +8,16 @@ This changelog is derived from git release tags and commit history on `main`.
 
 - No changes yet.
 
+## [1.15.0] - 2027-01-01
+
+- feat(timelines): add persistent timeline ordering
+- feat(timelines): add remote public timeline support
+- fix(theme): fall back to default when config contains invalid theme
+- feat(nix): automate default.nix version sync in release script and add Nix CI workflow
+- feat(packaging): embed AppImageUpdate information and generate zsync delta files
+- fix(tests): annotate mock tokens and chmod tests for Bandit scanning
+- fix(security): resolve Bandit code scanning alerts and configure workflow exclusions
+
 ## [1.14.2] - 2026-09-03
 
 - fix(version): prioritize pyproject.toml as single source of truth for version detection
