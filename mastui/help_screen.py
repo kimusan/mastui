@@ -34,6 +34,7 @@ class HelpScreen(ModalScreen):
             table.add_row("down", "Move selection down")
             table.add_row("left", "Focus timeline to the left")
             table.add_row("right", "Focus timeline to the right")
+            table.add_row("[ / ]", "Move timeline column left / right")
             table.add_row("g", "Jump to top of timeline")
             table.add_row("r", "Refresh all timelines")
             table.add_row("c", "Compose new post")

@@ -579,10 +579,41 @@ ConfigScreen .collapsible--title {
     margin-left: 1;
 }
 
+.remote-row-actions Button {
+    margin-left: 1;
+}
+
+.remote-row-actions Button:first-child {
+    margin-left: 0;
+}
+
 .remote-row-button {
     min-width: 3;
     height: 1;
     padding: 0 1;
+}
+
+#timeline_order_list {
+    width: 100%;
+    height: 12;
+    border: tall $panel;
+    background: $surface-darken-1;
+    padding: 0;
+    margin-bottom: 1;
+}
+
+#timeline_order_list ListItem {
+    width: 100%;
+    padding: 0;
+    border: none;
+    height: auto;
+}
+
+#timeline_order_actions {
+    width: 100%;
+    height: auto;
+    align-horizontal: right;
+    padding-top: 1;
 }
 
 #remote_add_controls {

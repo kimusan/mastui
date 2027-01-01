@@ -15,6 +15,59 @@ log = logging.getLogger(__name__)
 
 MAX_REMOTE_TIMELINES = 5
 REMOTE_TIMELINE_SCOPES = ("local", "federated")
+BUILTIN_TIMELINE_ORDER = ("home", "local", "notifications", "federated", "direct")
+BUILTIN_TIMELINE_LABELS = {
+    "home": "Home",
+    "local": "Local",
+    "notifications": "Notifications",
+    "federated": "Federated",
+    "direct": "Direct Messages",
+}
+
+
+def default_timeline_order(remote_timelines: list[dict] | None = None) -> list[str]:
+    """Return the default column order for built-in and remote timelines."""
+    remote_ids = []
+    for entry in remote_timelines or []:
+        if not isinstance(entry, dict):
+            continue
+        rid = entry.get("id")
+        if not rid and entry.get("host"):
+            rid = make_remote_timeline_id(
+                str(entry["host"]), str(entry.get("scope", "local"))
+            )
+        if rid:
+            remote_ids.append(rid)
+    return ["home", "local", "notifications", "federated", *remote_ids, "direct"]
+
+
+def normalize_timeline_order(
+    raw_order: list[str] | None,
+    remote_timelines: list[dict] | None = None,
+) -> list[str]:
+    """Normalize a stored timeline order against currently valid timeline IDs."""
+    valid_defaults = default_timeline_order(remote_timelines)
+    valid_set = set(valid_defaults)
+
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for item in raw_order or []:
+        tid = str(item).strip()
+        if tid and tid in valid_set and tid not in seen:
+            ordered.append(tid)
+            seen.add(tid)
+
+    # Append any newly added or missing timelines in default relative order
+    for tid in valid_defaults:
+        if tid not in seen:
+            if tid.startswith("remote-") and "direct" in ordered:
+                direct_idx = ordered.index("direct")
+                ordered.insert(direct_idx, tid)
+            else:
+                ordered.append(tid)
+            seen.add(tid)
+
+    return ordered
 
 
 def make_remote_timeline_id(host: str, scope: str = "local") -> str:
@@ -136,6 +189,12 @@ class Config:
         self.remote_timelines_file = self.profile_path / "remote_timelines.json"
         self.remote_timelines: list[dict] = self._load_remote_timelines()
 
+        stored_order = config_values.get("TIMELINE_ORDER", "")
+        raw_order = [part.strip() for part in stored_order.split(",") if part.strip()] if stored_order else None
+        self.timeline_order: list[str] = normalize_timeline_order(
+            raw_order, self.remote_timelines
+        )
+
     def _load_remote_timelines(self) -> list[dict]:
         """Load configured remote timelines from the profile directory."""
         if not self.remote_timelines_file.exists():
@@ -197,8 +256,17 @@ class Config:
                 return entry
         return None
 
+    def get_ordered_timeline_ids(self) -> list[str]:
+        """Return the normalized, persistent order of all known timeline IDs."""
+        self.timeline_order = normalize_timeline_order(
+            self.timeline_order, self.remote_timelines
+        )
+        return list(self.timeline_order)
+
 
     def save_config(self):
+        self.save_remote_timelines()
+        ordered_ids = self.get_ordered_timeline_ids()
         with open(self.env_file, "w") as f:
             if self.mastodon_host:
                 f.write(f"MASTODON_HOST={self.mastodon_host}\n")
@@ -237,8 +305,8 @@ class Config:
             f.write(f"NOTIFICATIONS_POPUPS_REBLOGS={'on' if self.notifications_popups_reblogs else 'off'}\n")
             f.write(f"NOTIFICATIONS_POPUPS_FAVOURITES={'on' if self.notifications_popups_favourites else 'off'}\n")
             f.write(f"POST_LANGUAGES={','.join(self.post_languages)}\n")
+            f.write(f"TIMELINE_ORDER={','.join(ordered_ids)}\n")
         _restrict_file_permissions(self.env_file)
-        self.save_remote_timelines()
 
     def save_credentials(self, host, client_id, client_secret, access_token):
         self.mastodon_host = host

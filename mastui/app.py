@@ -1354,6 +1354,50 @@ class Mastui(App):
         """Focus the previous visible timeline column."""
         self._focus_timeline(-1)
 
+    def _move_focused_column(self, offset: int) -> None:
+        """Swap the focused timeline column with its left/right neighbor and persist."""
+        if self._is_modal_or_splash_active() or not self.config:
+            return
+        try:
+            timelines_container = self.query_one(Timelines)
+        except Exception:
+            return
+        visible = list(timelines_container.query(Timeline))
+        if len(visible) < 2:
+            return
+
+        focused_idx = next((i for i, tl in enumerate(visible) if tl.has_focus), None)
+        if focused_idx is None:
+            return
+        target_idx = focused_idx + offset
+        if not (0 <= target_idx < len(visible)):
+            return
+
+        focused_tl = visible[focused_idx]
+        neighbor_tl = visible[target_idx]
+        if offset < 0:
+            timelines_container.move_child(focused_tl, before=neighbor_tl)
+        else:
+            timelines_container.move_child(focused_tl, after=neighbor_tl)
+        focused_tl.scroll_visible(animate=False)
+        focused_tl.focus()
+
+        order = self.config.get_ordered_timeline_ids()
+        if focused_tl.id in order and neighbor_tl.id in order:
+            idx_a = order.index(focused_tl.id)
+            idx_b = order.index(neighbor_tl.id)
+            order[idx_a], order[idx_b] = order[idx_b], order[idx_a]
+            self.config.timeline_order = order
+            self.config.save_config()
+
+    def action_move_column_left(self) -> None:
+        """Move the focused timeline column one position to the left."""
+        self._move_focused_column(-1)
+
+    def action_move_column_right(self) -> None:
+        """Move the focused timeline column one position to the right."""
+        self._move_focused_column(1)
+
     @on(ViewProfile)
     def on_view_profile(self, message: ViewProfile) -> None:
         if isinstance(self.screen, ModalScreen):
@@ -1463,7 +1507,21 @@ class Mastui(App):
                 self.query_one(CustomHeader).hide_dm_notification()
                 if not dm_timeline_query:  # If it doesn't exist, create it
                     new_timeline = Timeline("Direct Messages", id="direct")
-                    timelines_container.mount(new_timeline)
+                    mounted_timelines = list(timelines_container.query(Timeline))
+                    order = self.config.get_ordered_timeline_ids()
+                    dm_pos = order.index("direct") if "direct" in order else len(order)
+                    before_widget = next(
+                        (
+                            tl
+                            for tl in mounted_timelines
+                            if tl.id in order and order.index(tl.id) > dm_pos
+                        ),
+                        None,
+                    )
+                    if before_widget is not None:
+                        timelines_container.mount(new_timeline, before=before_widget)
+                    else:
+                        timelines_container.mount(new_timeline)
                     new_timeline.scroll_visible()  # Make sure it's visible
                     new_timeline.focus()  # Focus the new timeline
             else:

@@ -656,26 +656,43 @@ class Timelines(Static):
     """A widget to display the three timelines."""
 
     def compose(self):
-        if self.app.config.home_timeline_enabled:
-            yield Timeline("Home", id="home")
-        if self.app.config.local_timeline_enabled:
-            yield Timeline("Local", id="local")
-        if self.app.config.notifications_timeline_enabled:
-            yield Timeline("Notifications", id="notifications")
-        if self.app.config.federated_timeline_enabled:
-            yield Timeline("Federated", id="federated")
-        for remote in getattr(self.app.config, "remote_timelines", []):
+        config = self.app.config
+        available: dict[str, Timeline] = {}
+
+        if config.home_timeline_enabled:
+            available["home"] = Timeline("Home", id="home")
+        if config.local_timeline_enabled:
+            available["local"] = Timeline("Local", id="local")
+        if config.notifications_timeline_enabled:
+            available["notifications"] = Timeline("Notifications", id="notifications")
+        if config.federated_timeline_enabled:
+            available["federated"] = Timeline("Federated", id="federated")
+        for remote in getattr(config, "remote_timelines", []):
             if remote.get("enabled", True):
                 scope = remote.get("scope", "local")
                 scope_label = "Local" if scope == "local" else "Federated"
-                yield Timeline(
+                available[remote["id"]] = Timeline(
                     f"{remote['host']} ({scope_label})",
                     id=remote["id"],
                     remote_host=remote["host"],
                     remote_scope=scope,
                 )
-        if self.app.config.direct_timeline_enabled:
-            yield Timeline("Direct Messages", id="direct")
+        if config.direct_timeline_enabled:
+            available["direct"] = Timeline("Direct Messages", id="direct")
+
+        if hasattr(config, "get_ordered_timeline_ids"):
+            ordered_ids = config.get_ordered_timeline_ids()
+        else:
+            ordered_ids = list(available.keys())
+
+        emitted: set[str] = set()
+        for tid in ordered_ids:
+            if tid in available and tid not in emitted:
+                emitted.add(tid)
+                yield available[tid]
+        for tid, widget in available.items():
+            if tid not in emitted:
+                yield widget
 
     def on_mount(self) -> None:
         """Focus the first timeline when mounted."""

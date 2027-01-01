@@ -15,9 +15,12 @@ from textual.containers import Grid, Vertical, Horizontal
 from textual import on
 
 from mastui.config import (
+    BUILTIN_TIMELINE_LABELS,
     MAX_REMOTE_TIMELINES,
+    default_timeline_order,
     make_remote_timeline_id,
     normalize_remote_timeline_entry,
+    normalize_timeline_order,
 )
 from mastui.keybind_screen import KeybindScreen
 from mastui.languages import (
@@ -91,6 +94,49 @@ class RemoteTimelineRow(ListItem):
                 )
 
 
+class TimelineOrderRow(ListItem):
+    """Visual row for ordering a timeline column."""
+
+    def __init__(
+        self,
+        timeline_id: str,
+        label: str,
+        enabled: bool,
+        is_first: bool,
+        is_last: bool,
+    ) -> None:
+        super().__init__(classes="remote-row-item")
+        self.can_focus = False
+        self.timeline_id = timeline_id
+        self.label_text = label
+        self.enabled = enabled
+        self.is_first = is_first
+        self.is_last = is_last
+
+    def compose(self):
+        status_label = "Visible" if self.enabled else "Hidden"
+        with Horizontal(classes="remote-row"):
+            yield Label(
+                f"{self.label_text} [{status_label}]",
+                classes="remote-row-label",
+            )
+            with Horizontal(classes="remote-row-actions"):
+                yield Button(
+                    "↑",
+                    id=f"timeline_order_up__{self.timeline_id}",
+                    disabled=self.is_first,
+                    classes="remote-row-button",
+                    compact=True,
+                )
+                yield Button(
+                    "↓",
+                    id=f"timeline_order_down__{self.timeline_id}",
+                    disabled=self.is_last,
+                    classes="remote-row-button",
+                    compact=True,
+                )
+
+
 class ConfigScreen(ModalScreen):
     """A modal screen for changing settings."""
 
@@ -98,6 +144,7 @@ class ConfigScreen(ModalScreen):
         super().__init__(**kwargs)
         self.language_codes: list[str] = []
         self.remote_timelines: list[dict] = []
+        self.timeline_order: list[str] = []
         self._verifying_remote: bool = False
 
     def compose(self):
@@ -106,6 +153,9 @@ class ConfigScreen(ModalScreen):
         self.remote_timelines = [
             dict(entry) for entry in getattr(config, "remote_timelines", [])
         ]
+        self.timeline_order = normalize_timeline_order(
+            getattr(config, "timeline_order", None), self.remote_timelines
+        )
         with Vertical(id="config-dialog") as d:
             d.border_title = "Mastui Options"
 
@@ -190,6 +240,18 @@ class ConfigScreen(ModalScreen):
                             id="remote_verify_spinner", classes="hidden"
                         )
                         yield Static("", id="remote_verify_status")
+
+            with Collapsible(title="Timeline Order"):
+                with Vertical(classes="language-config-group"):
+                    yield Static(
+                        "Set the left-to-right column order of your timelines (or use [ / ] in the main view).",
+                        classes="language-help-text",
+                    )
+                    with ListView(id="timeline_order_list"):
+                        for row in self._timeline_order_row_widgets():
+                            yield row
+                    with Horizontal(id="timeline_order_actions"):
+                        yield Button("Reset Order", id="timeline_order_reset_button")
 
             with Collapsible(title="Auto-Refresh (in minutes)"):
                 with Grid(classes="config-group-body", id="auto_refresh_grid"):
@@ -317,6 +379,15 @@ class ConfigScreen(ModalScreen):
         elif button_id and button_id.startswith("remote_remove__"):
             remote_id = button_id.split("remote_remove__", 1)[1]
             self._remove_remote_timeline(remote_id)
+        elif button_id == "timeline_order_reset_button":
+            self.timeline_order = default_timeline_order(self.remote_timelines)
+            self._render_timeline_order_rows()
+        elif button_id and button_id.startswith("timeline_order_up__"):
+            tid = button_id.split("timeline_order_up__", 1)[1]
+            self._move_timeline_order(tid, -1)
+        elif button_id and button_id.startswith("timeline_order_down__"):
+            tid = button_id.split("timeline_order_down__", 1)[1]
+            self._move_timeline_order(tid, 1)
         elif button_id == "language_add_button":
             self._add_language_from_controls()
         elif button_id == "language_reset_button":
@@ -343,15 +414,25 @@ class ConfigScreen(ModalScreen):
                     collapsible.collapsed = True
 
     def on_switch_changed(self, event: Switch.Changed) -> None:
-        if event.switch.id == "auto_prune_cache" and event.value:
+        switch_id = event.switch.id or ""
+        if switch_id == "auto_prune_cache" and event.value:
             self.app.prune_cache()
-        elif event.switch.id and event.switch.id.startswith("remote_vis__"):
-            remote_id = event.switch.id.split("remote_vis__", 1)[1]
+        elif switch_id.startswith("remote_vis__"):
+            remote_id = switch_id.split("remote_vis__", 1)[1]
             for entry in self.remote_timelines:
                 if entry["id"] == remote_id:
                     entry["enabled"] = bool(event.value)
                     break
             self._render_remote_timeline_rows()
+            self._render_timeline_order_rows()
+        elif switch_id in {
+            "home_timeline_enabled",
+            "local_timeline_enabled",
+            "notifications_timeline_enabled",
+            "federated_timeline_enabled",
+            "direct_timeline_enabled",
+        }:
+            self._render_timeline_order_rows()
 
     def _remote_timeline_row_widgets(self):
         if not self.remote_timelines:
@@ -527,9 +608,13 @@ class ConfigScreen(ModalScreen):
         )
         if entry and not any(item["id"] == entry["id"] for item in self.remote_timelines):
             self.remote_timelines.append(entry)
+        self.timeline_order = normalize_timeline_order(
+            self.timeline_order, self.remote_timelines
+        )
         self.query_one("#remote_host_input", Input).value = ""
         self._render_remote_timeline_rows()
         self._render_remote_visibility_and_refresh()
+        self._render_timeline_order_rows()
         scope_label = "Local" if scope == "local" else "Federated"
         self._set_remote_verify_state(False, f"Verified and added {host} ({scope_label}).")
         self.app.notify(f"Added {host} ({scope_label}).", severity="information")
@@ -539,9 +624,63 @@ class ConfigScreen(ModalScreen):
         self.remote_timelines = [
             item for item in self.remote_timelines if item["id"] != remote_id
         ]
+        self.timeline_order = normalize_timeline_order(
+            self.timeline_order, self.remote_timelines
+        )
         self._render_remote_timeline_rows()
         self._render_remote_visibility_and_refresh()
+        self._render_timeline_order_rows()
         self.query_one("#remote_verify_status", Static).update("")
+
+    def _timeline_display_info(self, timeline_id: str) -> tuple[str, bool]:
+        """Return (display_label, is_enabled) for a built-in or remote timeline ID."""
+        if timeline_id in BUILTIN_TIMELINE_LABELS:
+            switch_id = f"#{timeline_id}_timeline_enabled"
+            try:
+                enabled = bool(self.query_one(switch_id, Switch).value)
+            except Exception:
+                config = self.app.config
+                enabled = bool(getattr(config, f"{timeline_id}_timeline_enabled", False))
+            return BUILTIN_TIMELINE_LABELS[timeline_id], enabled
+
+        for entry in self.remote_timelines:
+            if entry["id"] == timeline_id:
+                scope_label = "Local" if entry.get("scope", "local") == "local" else "Federated"
+                return f"{entry['host']} ({scope_label})", bool(entry.get("enabled", True))
+        return timeline_id, False
+
+    def _timeline_order_row_widgets(self):
+        ordered = normalize_timeline_order(self.timeline_order, self.remote_timelines)
+        self.timeline_order = ordered
+        last_index = len(ordered) - 1
+        for index, tid in enumerate(ordered):
+            label, enabled = self._timeline_display_info(tid)
+            yield TimelineOrderRow(
+                tid, label, enabled, index == 0, index == last_index
+            )
+
+    def _render_timeline_order_rows(self) -> None:
+        list_view = self.query_one("#timeline_order_list", ListView)
+        for child in list(list_view.children):
+            child.remove()
+        for row in self._timeline_order_row_widgets():
+            list_view.mount(row)
+
+    def _move_timeline_order(self, timeline_id: str, offset: int) -> None:
+        ordered = normalize_timeline_order(self.timeline_order, self.remote_timelines)
+        try:
+            current_index = ordered.index(timeline_id)
+        except ValueError:
+            return
+        new_index = current_index + offset
+        if not 0 <= new_index < len(ordered):
+            return
+        ordered[current_index], ordered[new_index] = (
+            ordered[new_index],
+            ordered[current_index],
+        )
+        self.timeline_order = ordered
+        self._render_timeline_order_rows()
 
     def _language_row_widgets(self):
         if not self.language_codes:
@@ -676,6 +815,9 @@ class ConfigScreen(ModalScreen):
         new_remote_ids = {item["id"] for item in self.remote_timelines}
         removed_ids = previous_remote_ids - new_remote_ids
         config.remote_timelines = [dict(item) for item in self.remote_timelines]
+        config.timeline_order = normalize_timeline_order(
+            self.timeline_order, config.remote_timelines
+        )
         cache = getattr(self.app, "cache", None)
         if cache and removed_ids:
             for removed_id in removed_ids:

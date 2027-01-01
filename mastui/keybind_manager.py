@@ -31,6 +31,8 @@ class KeybindManager:
             "scroll_down": "down",
             "focus_previous_column": "left",
             "focus_next_column": "right",
+            "move_column_left": "[",
+            "move_column_right": "]",
             "show_help": "?",
             "view_log": "f12",
         }
@@ -57,6 +59,8 @@ class KeybindManager:
             "scroll_down": "Move selection down",
             "focus_previous_column": "Focus previous column",
             "focus_next_column": "Focus next column",
+            "move_column_left": "Move timeline column left",
+            "move_column_right": "Move timeline column right",
             "show_help": "Show this help screen",
             "view_log": "View Log File (Debug)",
         }
