@@ -1,7 +1,10 @@
 import hashlib
-from io import BytesIO
 import logging
+import os
+import sys
 import time
+from io import BytesIO
+
 import httpx
 from PIL import Image as PILImage
 from textual import events
@@ -11,6 +14,7 @@ from textual.widgets import Static
 try:
     import textual_image._terminal as _ti_term
     from textual_image._terminal import CellSize as _TICellSize
+    from textual_image._terminal import TerminalError as _TerminalError
 
     if not hasattr(_ti_term.get_cell_size, "_result"):
         setattr(_ti_term.get_cell_size, "_result", _TICellSize(10, 20))
@@ -22,10 +26,46 @@ try:
 
     _ti_term.capture_terminal_response = _suppress_terminal_query
 except Exception:  # nosec B110 - textual_image may not be installed in all environments
-    pass
+    _TerminalError = RuntimeError
 
+import textual_image.renderable.tgp as _tgp_mod
 from textual_image.renderable import HalfcellImage, Image, TGPImage
 from textual_image.widget.sixel import Image as SixelWidget
+
+_TGP_MESSAGE_START = "\x1b_G"
+_TGP_MESSAGE_END = "\x1b\\"
+
+
+def wrap_tmux_passthrough(sequence: str) -> str:
+    """Wrap a terminal escape sequence for tmux DCS passthrough."""
+    escaped = sequence.replace("\x1b", "\x1b\x1b")
+    return f"\x1bPtmux;{escaped}\x1b\\"
+
+
+def build_tgp_sequence(
+    *, payload: str | None = None, **kwargs: int | str | None
+) -> str:
+    """Build a TGP escape sequence, wrapping it for tmux when running inside tmux."""
+    params = ",".join(f"{k}={v}" for k, v in kwargs.items() if v is not None)
+    body = f";{payload}" if payload else ""
+    sequence = f"{_TGP_MESSAGE_START}{params}{body}{_TGP_MESSAGE_END}"
+    if os.environ.get("TMUX"):
+        return wrap_tmux_passthrough(sequence)
+    return sequence
+
+
+def _send_tgp_message(
+    *, payload: str | None = None, **kwargs: int | str | None
+) -> None:
+    """Send a TGP escape sequence to stdout, with tmux passthrough when TMUX is set."""
+    if not sys.__stdout__:
+        raise _TerminalError("sys.__stdout__ is None")
+    sequence = build_tgp_sequence(payload=payload, **kwargs)
+    sys.__stdout__.write(sequence)
+    sys.__stdout__.flush()
+
+
+_tgp_mod._send_tgp_message = _send_tgp_message
 
 log = logging.getLogger(__name__)
 MAX_IMAGE_RETRIES = 3
